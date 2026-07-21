@@ -11,6 +11,7 @@ from __future__ import annotations
 from telegram import Update
 from telegram.ext import ContextTypes
 
+import database
 from logger import get_logger
 from services.request_tracker import request_tracker
 
@@ -24,12 +25,15 @@ async def handle_join_request(
     if req is None:
         return
 
-    chat_id   = req.chat.id
-    user_id   = req.from_user.id
-    user_name = req.from_user.full_name
+    chat_id    = req.chat.id
+    user_id    = req.from_user.id
+    user_name  = req.from_user.full_name
     chat_title = req.chat.title or str(chat_id)
 
+    # Add to both in-memory tracker AND database so the record
+    # survives bot restarts between request arrival and approval.
     request_tracker.add(chat_id, user_id)
+    await database.add_join_request(chat_id, user_id)
 
     logger.info(
         "Join request tracked — chat: '%s' (%d) | user: '%s' (%d) | "

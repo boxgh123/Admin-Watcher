@@ -103,38 +103,58 @@ async def receive_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
     await update.message.delete()
 
-    # Resolve the user
+    # ── Resolve the user ─────────────────────────────────────────────
+    _cancel_kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚫 Cancel", callback_data="add_admin_cancel")],
+    ])
+
+    text_stripped = text.strip().lstrip("@")
+    is_numeric    = text_stripped.lstrip("-").isdigit()
+
     try:
-        if text.lstrip("@").lstrip("-").isdigit():
-            # Numeric user ID
-            user_id = int(text.lstrip("@"))
+        if is_numeric:
+            # Plain numeric user ID (e.g. "123456789" or "-100…" for a channel)
+            user_id     = int(text_stripped)
             chat_member = await context.bot.get_chat_member(chat_id, user_id)
         else:
-            # Username — resolve via get_chat first
-            username = text.lstrip("@")
-            resolved = await context.bot.get_chat(f"@{username}")
-            user_id  = resolved.id
-            chat_member = await context.bot.get_chat_member(chat_id, user_id)
+            # Username — two-step: resolve to user_id via getChat, then
+            # confirm membership via getChatMember.
+            username = text_stripped          # already stripped of leading @
+            try:
+                resolved    = await context.bot.get_chat(f"@{username}")
+                user_id     = resolved.id
+                chat_member = await context.bot.get_chat_member(chat_id, user_id)
+            except TelegramError:
+                # getChat can fail for users whose profile the bot hasn't seen
+                # yet.  Give the owner a clear, actionable error.
+                await context.bot.send_message(
+                    update.effective_chat.id,
+                    f"❌ Could not resolve <b>@{username}</b>.\n\n"
+                    "Telegram does not always let bots look up users by username. "
+                    "Please send the person's <b>numeric User ID</b> instead.\n\n"
+                    "💡 The user can find their ID by messaging "
+                    "<a href=\"https://t.me/userinfobot\">@userinfobot</a>.",
+                    parse_mode="HTML",
+                    reply_markup=_cancel_kb,
+                    disable_web_page_preview=True,
+                )
+                return WAITING_FOR_USER
 
     except TelegramError as exc:
+        logger.warning("Could not resolve user from input %r: %s", text, exc)
         await context.bot.send_message(
             update.effective_chat.id,
-            f"❌ Could not find that user: `{exc}`\n\nPlease try again.",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🚫 Cancel", callback_data="add_admin_cancel")],
-            ]),
+            "❌ Could not find that user. Please check the ID or username and try again.",
+            reply_markup=_cancel_kb,
         )
         return WAITING_FOR_USER
 
-    # Make sure user is a member, not already an admin
+    # ── Validate membership ───────────────────────────────────────────
     if chat_member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
         await context.bot.send_message(
             update.effective_chat.id,
             "⚠️ That user is already an administrator in this channel.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🚫 Cancel", callback_data="add_admin_cancel")],
-            ]),
+            reply_markup=_cancel_kb,
         )
         return WAITING_FOR_USER
 
@@ -143,9 +163,7 @@ async def receive_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
             update.effective_chat.id,
             "⚠️ That user is not a member of the channel.\n"
             "They must join the channel first before being promoted.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🚫 Cancel", callback_data="add_admin_cancel")],
-            ]),
+            reply_markup=_cancel_kb,
         )
         return WAITING_FOR_USER
 

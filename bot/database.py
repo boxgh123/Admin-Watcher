@@ -3,8 +3,10 @@ Async SQLite database layer (aiosqlite).
 
 Tables
 ------
-channels        — one row per channel the bot manages
-promoted_admins — admins the bot itself promoted (so it can demote them)
+channels             — one row per channel the bot manages
+promoted_admins      — admins the bot itself promoted (so it can demote them)
+pending_join_requests— join requests received but not yet approved/declined
+                       (persisted so bot restarts don't lose tracking state)
 """
 
 from __future__ import annotations
@@ -39,6 +41,14 @@ async def init_db() -> None:
                 display_name TEXT,
                 permissions  TEXT NOT NULL,   -- JSON array of perm keys
                 promoted_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (chat_id, user_id)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS pending_join_requests (
+                chat_id    INTEGER NOT NULL,
+                user_id    INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (chat_id, user_id)
             )
         """)
@@ -135,3 +145,43 @@ async def is_bot_promoted(chat_id: int, user_id: int) -> bool:
             (chat_id, user_id),
         ) as cursor:
             return await cursor.fetchone() is not None
+
+
+# ──────────────────────────────────────────────
+# Pending join requests (persisted for restart safety)
+# ──────────────────────────────────────────────
+
+async def add_join_request(chat_id: int, user_id: int) -> None:
+    """Persist a pending join request so it survives bot restarts."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO pending_join_requests (chat_id, user_id) VALUES (?, ?)",
+            (chat_id, user_id),
+        )
+        await db.commit()
+
+
+async def remove_join_request(chat_id: int, user_id: int) -> None:
+    """Delete a join request once it has been approved or declined."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "DELETE FROM pending_join_requests WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        await db.commit()
+
+
+async def get_all_join_requests() -> dict[int, set[int]]:
+    """
+    Return all persisted pending join requests as {chat_id: {user_id, ...}}.
+    Used on startup to restore the in-memory request tracker.
+    """
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT chat_id, user_id FROM pending_join_requests"
+        ) as cursor:
+            rows = await cursor.fetchall()
+    result: dict[int, set[int]] = {}
+    for chat_id, user_id in rows:
+        result.setdefault(chat_id, set()).add(user_id)
+    return result

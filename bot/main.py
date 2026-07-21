@@ -45,9 +45,24 @@ logger = get_logger(__name__)
 
 
 async def post_init(application: Application) -> None:
-    """Run once on startup — initialise the database."""
+    """Run once on startup — initialise the database and restore state."""
+    from services.request_tracker import request_tracker
+
     await database.init_db()
     logger.info("Database initialised.")
+
+    # Restore pending join requests that arrived before this restart so
+    # the in-memory tracker is in sync with the persisted DB state.
+    pending = await database.get_all_join_requests()
+    total = 0
+    for chat_id, user_ids in pending.items():
+        for user_id in user_ids:
+            request_tracker.add(chat_id, user_id)
+            total += 1
+    if total:
+        logger.info("Restored %d pending join request(s) from DB.", total)
+    else:
+        logger.info("No pending join requests to restore.")
 
 
 def build_application() -> Application:
