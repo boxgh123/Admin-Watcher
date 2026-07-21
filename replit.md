@@ -1,45 +1,68 @@
-# [Project name]
+# Telegram Admin Guard Bot
 
-_Replace the heading above with the project's name, and this line with one sentence describing what this app does for users._
+A Python Telegram bot that enforces a strict no-approval policy in channels: any admin who approves even a single join request is immediately demoted.
 
 ## Run & Operate
 
-- `pnpm --filter @workspace/api-server run dev` — run the API server (port 5000)
-- `pnpm run typecheck` — full typecheck across all packages
-- `pnpm run build` — typecheck + build all packages
-- `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
-- `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
-- Required env: `DATABASE_URL` — Postgres connection string
+- `cd bot && python main.py` — run the bot (managed by the "Telegram Bot" workflow)
+- Required secret: `BOT_TOKEN` — Telegram bot token from @BotFather
 
 ## Stack
 
-- pnpm workspaces, Node.js 24, TypeScript 5.9
-- API: Express 5
-- DB: PostgreSQL + Drizzle ORM
-- Validation: Zod (`zod/v4`), `drizzle-zod`
-- API codegen: Orval (from OpenAPI spec)
-- Build: esbuild (CJS bundle)
+- Python 3.13, python-telegram-bot 21.6 (async, long-polling)
+- No database — pending requests are tracked in-process memory
 
 ## Where things live
 
-_Populate as you build — short repo map plus pointers to the source-of-truth file for DB schema, API contracts, theme files, etc._
+```
+bot/
+├── main.py                        # Entry point, Application setup, handler registration
+├── config.py                      # Env-var loading (fails loudly if BOT_TOKEN missing)
+├── logger.py                      # Centralised logging config
+├── requirements.txt               # Python dependencies
+├── handlers/
+│   ├── join_request_handler.py    # Tracks incoming join requests
+│   ├── member_update_handler.py   # Detects approvals → triggers demotion
+│   └── error_handler.py          # Global exception logger
+└── services/
+    ├── request_tracker.py         # Thread-safe in-memory pending-request store
+    └── admin_demote.py            # Calls promoteChatMember with all flags=False
+```
+
+## Bot Workflow (event flow)
+
+1. **User submits join request** → `chat_join_request` update fires →
+   `handle_join_request` stores `(chat_id, user_id)` in `RequestTracker`.
+
+2. **Admin approves the request** → `chat_member` update fires →
+   `handle_member_update` checks:
+   - New status is `member`? ✓
+   - This user had a tracked pending request? ✓
+   - Approver is not the bot itself? ✓
+   → calls `demote_admin()` immediately.
+
+3. **`demote_admin`** calls `bot.promote_chat_member(...)` with every privilege
+   flag set to `False`, stripping all admin rights from the offending user.
+
+## Required Bot Permissions (in the channel)
+
+Add the bot as an admin with at least:
+- **Invite users via link** — required to receive `chat_join_request` updates
+- **Add admins** (`can_promote_members`) — required to demote other admins
 
 ## Architecture decisions
 
-_Populate as you build — non-obvious choices a reader couldn't infer from the code (3-5 bullets)._
-
-## Product
-
-_Describe the high-level user-facing capabilities of this app once they exist._
+- **In-memory tracking only**: No DB is needed. If the bot restarts, requests submitted before restart won't be tracked — this is an acceptable trade-off for simplicity. Requests submitted after restart are tracked immediately.
+- **consume() is atomic**: The `RequestTracker.consume()` method checks and removes in one locked operation to prevent double-demotion on duplicate updates.
+- **Skip self-demotion**: The bot checks `approving_user.id == context.bot.id` before demoting, so it won't demote itself if it ever auto-approves a request.
+- **All privilege flags explicit**: `promote_chat_member` is called with every known flag set to `False` rather than relying on defaults, ensuring future Telegram API additions don't silently leave privileges intact.
 
 ## User preferences
 
-_Populate as you build — explicit user instructions worth remembering across sessions._
+_Populate as you build._
 
 ## Gotchas
 
-_Populate as you build — sharp edges, "always run X before Y" rules._
-
-## Pointers
-
-- See the `pnpm-workspace` skill for workspace structure, TypeScript setup, and package details
+- The bot must be added **before** a join request is submitted — requests submitted before the bot joined won't be tracked.
+- The bot needs `can_promote_members` to demote others. If it lacks this, `demote_admin()` will log an error but not crash.
+- Telegram channels do not send `chat_member` updates unless the bot is an admin with the right permissions.
