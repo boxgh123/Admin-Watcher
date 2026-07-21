@@ -1,0 +1,123 @@
+Flow Design
+
+I will explain exactly how the bot should work.
+
+When a new user starts the bot by sending the **/start** command, the bot should first display a complete introduction explaining what the bot does, how it works, and what the user must do before using it.
+
+The bot should explain that:
+
+- The user must remove all existing administrators from the channel.
+- The bot must be added as an administrator with **all available admin permissions**.
+- The bot must receive every permission, including but not limited to:
+  - Add New Admins
+  - Invite Users via Link
+  - Ban Users
+  - Unban Users
+  - Delete Messages
+  - Manage Chat
+  - Manage Video Chats
+  - Restrict Members
+  - Change Channel Information
+  - Post Messages
+  - Edit Messages
+  - Pin Messages
+  - Anonymous Admin (if available)
+  - Every other administrator permission supported by Telegram.
+
+The bot should clearly state that it requires **full administrator access** to function correctly.
+
+After the introduction, the bot should display a button named:
+
+**➕ Add Me to Your Channel**
+
+When the user taps this button, Telegram should open the channel/group selection screen so the user can add the bot as an administrator.
+
+Once the bot has been added, it should automatically verify all of its administrator permissions.
+
+If any required permission is missing, the bot should send a report like this:
+
+✅ Invite Users via Link
+
+✅ Ban Users
+
+❌ Add New Admins
+
+❌ Manage Chat
+
+✅ Delete Messages
+
+...
+
+The bot should then tell the user:
+
+"These permissions are still missing. Please grant every required administrator permission before continuing."
+
+Only after every required permission has been granted should the bot continue.
+
+One Telegram user should be able to connect multiple channels. Therefore, the dashboard should include an **Add Channel** button so users can connect as many channels as they want.
+
+--------------------------------------------------
+
+Adding Administrators
+
+The dashboard should also contain another button:
+
+**Add Admin**
+
+When the user taps this button, the bot should ask for either:
+
+- Telegram User ID
+or
+- Telegram Username
+
+of the person who should become an administrator.
+
+After receiving the user information, the bot should display every available administrator permission using monospaced (mono-font) formatting.
+
+The bot should instruct the owner:
+
+"Select which administrator permissions you want this user to receive."
+
+Permissions should be added one by one.
+
+For example:
+
+The owner taps **Invite Users via Link** and sends it.
+
+The bot asks whether another permission should be added.
+
+The interface should contain two buttons:
+
+➕ Add More Permissions
+
+✅ Done
+
+The owner can continue adding permissions until finished.
+
+When the owner taps **Done**, the bot should automatically search the channel members/subscribers to verify whether that user is already a member of the channel.
+
+If the user is found, the bot should automatically promote them with exactly the selected administrator permissions.
+
+The channel owner should never promote administrators manually. The bot itself must perform the promotion.
+
+--------------------------------------------------
+
+Monitoring System
+
+After administrators have been added, the bot must continuously monitor every administrator in the connected channel.
+
+The monitoring must remain active at all times.
+
+If **any administrator** accepts **even a single pending join request**, the bot must immediately:
+
+- Remove every administrator permission from that administrator.
+- Demote the administrator back to a normal member.
+- Instantly stop their administrator access.
+
+This action must happen immediately after the first accepted join request.
+
+The monitoring system should work continuously in the background for every connected channel.
+
+The entire bot should be implemented in **Python**, and all future features and changes should also be written in Python.
+
+Also, activate and configure the entire code using the Telegram bot token that I provided.

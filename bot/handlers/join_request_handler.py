@@ -1,16 +1,9 @@
 """
-Join Request Handler
-====================
-Fires when a user submits a join request for any channel/group where
-the bot is an administrator.
+Join Request Handler — tracks every incoming join request.
 
-Responsibility:
-    Record the request in the tracker so that, if an admin later
-    approves it, the member-update handler can identify the approval
-    and trigger demotion.
-
-The bot does NOT approve or decline the request here — that decision
-belongs to the channel admins (and we watch them).
+When an admin later approves a request, the member_update_handler
+looks up this tracker to confirm it was a join-request approval
+(not a manual "add member" action) and identifies the approver.
 """
 
 from __future__ import annotations
@@ -27,24 +20,21 @@ logger = get_logger(__name__)
 async def handle_join_request(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Track every incoming join request."""
     req = update.chat_join_request
     if req is None:
         return
 
-    chat_id = req.chat.id
-    chat_title = req.chat.title or str(chat_id)
-    user_id = req.from_user.id
+    chat_id   = req.chat.id
+    user_id   = req.from_user.id
     user_name = req.from_user.full_name
+    chat_title = req.chat.title or str(chat_id)
 
     request_tracker.add(chat_id, user_id)
 
     logger.info(
         "Join request tracked — chat: '%s' (%d) | user: '%s' (%d) | "
-        "total pending in chat: %d",
-        chat_title,
-        chat_id,
-        user_name,
-        user_id,
+        "pending in chat: %d",
+        chat_title, chat_id,
+        user_name, user_id,
         request_tracker.pending_count(chat_id),
     )

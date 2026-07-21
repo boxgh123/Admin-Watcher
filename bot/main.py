@@ -1,62 +1,86 @@
 """
-Telegram Admin Guard Bot
-========================
-Entry point — builds the Application, registers all handlers, and starts
-long-polling for updates.
+Telegram Admin Guard Bot — Entry Point
 
-Bot workflow
-------------
-1. The bot is added as an administrator to a Telegram channel/group.
-   Required bot permissions:
-     • Invite users via link  (to see / manage join requests)
-     • Add admins             (to demote offending admins)
+Registers all handlers and starts long-polling.
 
-2. When a user submits a join request the bot records it in memory
-   (join_request_handler.py).
-
-3. When any chat member's status changes to "member", the bot checks
-   whether that user had a pending join request (member_update_handler.py).
-   If so, it identifies the admin who approved the request and
-   immediately strips all their admin privileges (admin_demote.py).
-
-The bot never approves join requests on its own — it only watches and
-acts as an enforcement layer on top of the normal admin workflow.
+Handler overview
+----------------
+/start                       → intro message + "Add Me" button
+my_chat_member (admin)       → permission check, record channel
+my_chat_member (left/banned) → remove channel from DB
+callback: dashboard          → show connected channels
+callback: recheck:<id>       → re-check bot permissions
+callback: list_admins:<id>   → show bot-promoted admins
+ConversationHandler          → add-admin flow (multi-step)
+chat_join_request            → track pending requests
+chat_member                  → detect approval → demote
 """
 
 from __future__ import annotations
 
+import warnings
+warnings.filterwarnings("ignore", message=".*per_message.*", category=UserWarning)
+
 from telegram import Update
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     ChatJoinRequestHandler,
     ChatMemberHandler,
+    CommandHandler,
 )
 
-import config  # validates BOT_TOKEN at import time
+import config
+import database
+from handlers.add_admin_conv import build_add_admin_conv
+from handlers.dashboard import list_admins, show_dashboard
 from handlers.error_handler import handle_error
 from handlers.join_request_handler import handle_join_request
 from handlers.member_update_handler import handle_member_update
+from handlers.my_chat_member_handler import handle_my_chat_member, handle_recheck
+from handlers.start import start
 from logger import get_logger
 
 logger = get_logger(__name__)
 
 
+async def post_init(application: Application) -> None:
+    """Run once on startup — initialise the database."""
+    await database.init_db()
+    logger.info("Database initialised.")
+
+
 def build_application() -> Application:
-    """Construct and configure the bot Application."""
-    app = Application.builder().token(config.BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(config.BOT_TOKEN)
+        .post_init(post_init)
+        .build()
+    )
 
-    # ── Handler registration (order matters for overlapping filters) ───
+    # ── Core commands ─────────────────────────────────────────────────
+    app.add_handler(CommandHandler("start", start))
 
-    # Track every new join request so we can detect approvals later.
+    # ── Bot status changes (added to / removed from channel) ──────────
+    app.add_handler(
+        ChatMemberHandler(handle_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
+    )
+
+    # ── Add-admin conversation (multi-step) ───────────────────────────
+    app.add_handler(build_add_admin_conv())
+
+    # ── Dashboard callbacks ───────────────────────────────────────────
+    app.add_handler(CallbackQueryHandler(show_dashboard,  pattern="^dashboard$"))
+    app.add_handler(CallbackQueryHandler(handle_recheck,  pattern=r"^recheck:-?\d+$"))
+    app.add_handler(CallbackQueryHandler(list_admins,     pattern=r"^list_admins:-?\d+$"))
+
+    # ── Join-request monitoring ───────────────────────────────────────
     app.add_handler(ChatJoinRequestHandler(handle_join_request))
-
-    # Detect member-status changes in channels/groups (not bot's own status).
-    # ChatMemberHandler.CHAT_MEMBER fires for other members' updates.
     app.add_handler(
         ChatMemberHandler(handle_member_update, ChatMemberHandler.CHAT_MEMBER)
     )
 
-    # Catch-all error handler — keeps the bot alive on unexpected errors.
+    # ── Global error handler ──────────────────────────────────────────
     app.add_error_handler(handle_error)
 
     return app
@@ -67,17 +91,15 @@ def main() -> None:
 
     app = build_application()
 
-    # Request the update types we need explicitly so Telegram filters
-    # server-side and reduces unnecessary traffic.
-    allowed_updates = [
-        Update.CHAT_JOIN_REQUEST,
-        Update.CHAT_MEMBER,
-    ]
-
-    logger.info("Bot is running. Polling for updates (Ctrl+C to stop).")
     app.run_polling(
-        allowed_updates=allowed_updates,
-        drop_pending_updates=True,  # ignore stale updates from before startup
+        allowed_updates=[
+            Update.MESSAGE,
+            Update.CALLBACK_QUERY,
+            Update.CHAT_JOIN_REQUEST,
+            Update.CHAT_MEMBER,
+            Update.MY_CHAT_MEMBER,
+        ],
+        drop_pending_updates=True,
     )
 
 
