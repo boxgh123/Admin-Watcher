@@ -171,6 +171,21 @@ async def remove_join_request(chat_id: int, user_id: int) -> None:
         await db.commit()
 
 
+async def consume_join_request(chat_id: int, user_id: int) -> bool:
+    """
+    Atomically delete the pending join request and return True if it existed.
+    Used as a race-free "claim" so only one code path (update handler OR
+    polling monitor) triggers demotion for the same approval event.
+    """
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "DELETE FROM pending_join_requests WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
 async def get_all_join_requests() -> dict[int, set[int]]:
     """
     Return all persisted pending join requests as {chat_id: {user_id, ...}}.
