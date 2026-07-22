@@ -46,9 +46,8 @@ logger = get_logger(__name__)
 
 async def post_init(application: Application) -> None:
     """Run once on startup — initialise DB, restore state, start monitor."""
-    import asyncio
     from services.request_tracker import request_tracker
-    from services.monitor import run_monitor
+    import services.monitor as monitor
 
     await database.init_db()
     logger.info("Database initialised.")
@@ -65,11 +64,10 @@ async def post_init(application: Application) -> None:
     else:
         logger.info("No pending join requests to restore.")
 
-    # Start the background polling monitor.  This is the reliable fallback
-    # that catches approvals even when Telegram never delivers chat_member
-    # updates to the bot.
-    asyncio.create_task(run_monitor(application.bot))
-    logger.info("Background join-request monitor scheduled.")
+    # Start the polling monitor.  monitor.start() registers the task in a
+    # module-level set so it is never garbage-collected mid-run.
+    monitor.start(application.bot)
+    logger.info("Background join-request monitor started (polling every %ds).", monitor.POLL_INTERVAL)
 
 
 def build_application() -> Application:

@@ -1,23 +1,29 @@
 """
-Background polling monitor — the reliable fallback for join-request detection.
+Background polling monitor — reliable enforcement fallback.
 
 Why this exists
 ---------------
-Telegram channels do NOT reliably deliver chat_member updates to bots.
-The update can arrive late, be omitted entirely, or carry an anonymous
-channel entity as from_user instead of the actual human admin.
+Telegram channels do NOT reliably deliver chat_member updates. This
+monitor polls every POLL_INTERVAL seconds and is the primary enforcement
+path for tracked join requests.
 
-This monitor polls every POLL_INTERVAL seconds.  For every pending join
-request stored in the DB it calls getChatMember to see if the user has
-become a full member.  If they have, the join request was approved, and
-we immediately demote all bot-promoted admins in that channel.
+How it works
+------------
+For every pending join request stored in the DB:
+  1. Call getChatMember to check if the user is now a full member.
+  2. If yes → atomically claim the record via consume_join_request().
+  3. Demote ALL bot-promoted admins in that channel immediately.
 
-Deduplication with the chat_member update handler
---------------------------------------------------
-database.consume_join_request() is an atomic SQL DELETE that returns
-True only if the row existed and was just deleted.  Both this monitor
-and the update handler call it; whichever fires first gets True and
-performs the demotion — the other silently skips.
+Deduplication
+-------------
+consume_join_request() is an atomic SQL DELETE. Both this monitor and
+the chat_member update handler call it; whichever fires first gets True
+and performs the demotion — the other silently skips.
+
+Task lifecycle
+--------------
+The task reference is kept in a module-level set to prevent Python's GC
+from silently discarding it between sweeps.
 """
 
 from __future__ import annotations
@@ -35,73 +41,121 @@ from services.request_tracker import request_tracker
 
 logger = get_logger(__name__)
 
-POLL_INTERVAL = 8   # seconds between full sweeps
+POLL_INTERVAL = 5   # seconds between full sweeps
+
+# ── Task registry (prevents GC) ───────────────────────────────────────
+_tasks: set[asyncio.Task] = set()
 
 
-async def run_monitor(bot: Bot) -> None:
+def start(bot: Bot) -> asyncio.Task:
     """
-    Infinite loop — launch once with asyncio.create_task() from post_init.
+    Create and register the monitor task.  Call once from post_init.
+    Returns the Task so the caller can also hold a reference if desired.
     """
+    task = asyncio.create_task(_run(bot), name="join-request-monitor")
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return task
+
+
+# ── Main loop ─────────────────────────────────────────────────────────
+
+async def _run(bot: Bot) -> None:
     logger.info("Join-request monitor started (polling every %ds).", POLL_INTERVAL)
+    sweep_n = 0
     while True:
-        try:
-            await _sweep(bot)
-        except Exception as exc:
-            logger.error("Monitor sweep error: %s", exc, exc_info=True)
         await asyncio.sleep(POLL_INTERVAL)
+        sweep_n += 1
+        try:
+            hits = await _sweep(bot)
+            # Log a heartbeat every 60 s so we can confirm it's alive
+            if sweep_n % (60 // POLL_INTERVAL) == 0:
+                pending_total = sum(
+                    len(v) for v in (await database.get_all_join_requests()).values()
+                )
+                logger.info(
+                    "Monitor heartbeat — sweep #%d | pending tracked requests: %d",
+                    sweep_n, pending_total,
+                )
+            if hits:
+                logger.info("Monitor sweep #%d — acted on %d approval(s).", sweep_n, hits)
+        except asyncio.CancelledError:
+            logger.info("Monitor task cancelled.")
+            raise
+        except Exception as exc:
+            logger.error("Monitor sweep #%d error: %s", sweep_n, exc, exc_info=True)
 
 
-async def _sweep(bot: Bot) -> None:
-    """Check every persisted pending join request once."""
+# ── Sweep ─────────────────────────────────────────────────────────────
+
+async def _sweep(bot: Bot) -> int:
+    """
+    Check every persisted pending join request.
+    Returns the number of approvals detected this sweep.
+    """
     pending = await database.get_all_join_requests()
     if not pending:
-        return
+        return 0
 
+    hits = 0
     for chat_id, user_ids in pending.items():
         for user_id in list(user_ids):
-            await _check_one(bot, chat_id, user_id)
+            if await _check_one(bot, chat_id, user_id):
+                hits += 1
+    return hits
 
 
-async def _check_one(bot: Bot, chat_id: int, user_id: int) -> None:
+async def _check_one(bot: Bot, chat_id: int, user_id: int) -> bool:
+    """
+    Check a single tracked user.  Returns True if an approval was detected.
+    """
     try:
         member = await bot.get_chat_member(chat_id, user_id)
     except TelegramError as exc:
-        msg = str(exc).lower()
-        if any(k in msg for k in ("not found", "user not found", "chat not found", "deactivated")):
-            # Stale record — clean up
+        err = str(exc).lower()
+        # If the user/chat is gone entirely, clean up the stale record.
+        if any(k in err for k in ("user not found", "chat not found",
+                                   "bot was kicked", "deactivated",
+                                   "invalid user", "user_not_participant")):
             request_tracker.consume(chat_id, user_id)
             await database.remove_join_request(chat_id, user_id)
-            logger.debug("Removed stale join request: chat=%d user=%d (%s)", chat_id, user_id, exc)
-        # Network / rate-limit errors — skip this cycle silently
-        return
+            logger.debug(
+                "Removed stale join-request record: chat=%d user=%d (%s)",
+                chat_id, user_id, exc,
+            )
+        # All other errors (network, rate-limit) — skip this cycle.
+        return False
 
     if member.status not in (
         ChatMemberStatus.MEMBER,
         ChatMemberStatus.ADMINISTRATOR,
         ChatMemberStatus.OWNER,
     ):
-        return  # Still pending — nothing to do yet
+        return False   # Still pending or left — nothing to do yet
 
-    # The user is now a member — their join request was approved.
-    # Use DB delete as the atomic claim so only one path triggers demotion.
+    # User is now a member → their join request was approved.
+    # Atomic claim: returns True only if this sweep is the first to notice.
     was_pending = await database.consume_join_request(chat_id, user_id)
     if not was_pending:
-        return  # Already handled by the chat_member update handler
+        # Already handled by the chat_member update handler.
+        request_tracker.consume(chat_id, user_id)   # keep tracker in sync
+        return False
 
-    # Sync the in-memory tracker
     request_tracker.consume(chat_id, user_id)
-
-    logger.warning(
-        "MONITOR — join request approved: user %d is now MEMBER in chat %d. "
-        "Demoting all bot-promoted admins.",
-        user_id, chat_id,
-    )
 
     approved_name = (
         f"@{member.user.username}" if member.user.username
         else member.user.full_name
     )
+
+    logger.warning(
+        "MONITOR — join request approved: '%s' (%d) is now MEMBER in chat %d. "
+        "Demoting all bot-promoted admins.",
+        approved_name, user_id, chat_id,
+    )
+
     await demote_all_bot_admins(
         bot, chat_id,
-        triggered_by=f"join request approved for {approved_name} (detected by monitor)",
+        triggered_by=f"join request approved for {approved_name} (detected by polling monitor)",
     )
+    return True
